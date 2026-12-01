@@ -1,7 +1,8 @@
-import type { Level, Obstacle, Table, EmitterSettings, SegmentEntity, DiscEntity } from '../physics/types'
+import type { Level, Obstacle, Table, EmitterSettings, SegmentEntity, DiscEntity, GateConfig } from '../physics/types'
 import { cloneTable, isSegmentEntity } from '../physics/types'
 import type { Vec2 } from '../physics/geometry'
 import { uid } from '../physics/geometry'
+import { defaultGateConfig, sanitizeGateConfig } from '../physics/gates'
 
 export function cloneLevel(level: Level): Level {
   return {
@@ -73,6 +74,59 @@ export function addSegment(level: Level, a: Vec2, b: Vec2): { level: Level; id: 
     level: {
       ...level,
       table: { ...level.table, obstacles: [...level.table.obstacles, seg] },
+    },
+  }
+}
+
+/**
+ * Adds a periodic gate: a parent-task segment carrying the canonical gate
+ * schedule (T=4, φ=0, open [1,3)) so the author only has to tune timing.
+ */
+export function addGate(level: Level, a: Vec2, b: Vec2): { level: Level; id: string } {
+  const id = uid()
+  const seg: SegmentEntity = {
+    id,
+    kind: 'segment',
+    name: '周期挡门',
+    a: clampPointToTable(a, level.table),
+    b: clampPointToTable(b, level.table),
+    gate: defaultGateConfig(),
+  }
+  return {
+    id,
+    level: {
+      ...level,
+      table: { ...level.table, obstacles: [...level.table.obstacles, seg] },
+    },
+  }
+}
+
+/**
+ * Sets (or removes, when `cfg` is null) the timing config of a segment gate.
+ * Patches are sanitized so T>0 and the half-open interval stay valid.
+ */
+export function setGateConfig(
+  level: Level,
+  id: string,
+  cfg: GateConfig | null | Partial<GateConfig>,
+): Level {
+  return {
+    ...level,
+    table: {
+      ...level.table,
+      obstacles: level.table.obstacles.map((obstacle) => {
+        if (obstacle.id !== id || !isSegmentEntity(obstacle)) return obstacle
+        if (cfg === null) {
+          const next = { ...obstacle }
+          delete next.gate
+          return next
+        }
+        const nextConfig =
+          'period' in cfg || 'phase' in cfg || 'openStart' in cfg || 'openEnd' in cfg
+            ? sanitizeGateConfig(cfg as Partial<GateConfig>, obstacle.gate ?? defaultGateConfig())
+            : (cfg as GateConfig)
+        return { ...obstacle, gate: nextConfig }
+      }),
     },
   }
 }

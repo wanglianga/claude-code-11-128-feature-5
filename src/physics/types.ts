@@ -2,6 +2,26 @@ import type { Vec2 } from './geometry'
 
 export type EntityKind = 'wall' | 'segment' | 'disc' | 'exit'
 
+/**
+ * Periodic gate timing. A gate is a parent-task finite segment whose
+ * collidability toggles on an absolute physical clock.
+ *
+ * Physical time `t` is judged by `phase = mod(t - phaseOffset, period)`; the
+ * gate is open exactly when `phase ∈ [openStart, openEnd)` (left-closed,
+ * right-open). While open it participates in no collision; while closed it is
+ * an ordinary mirror segment.
+ */
+export interface GateConfig {
+  /** Positive period T in seconds. */
+  period: number
+  /** Phase offset φ in the absolute-clock formula (t - φ) mod T. */
+  phase: number
+  /** Left edge of the open interval inside one period (inclusive). */
+  openStart: number
+  /** Right edge of the open interval inside one period (exclusive); <= period. */
+  openEnd: number
+}
+
 /** A finite, solid line segment. Walls and user obstacles share this shape. */
 export interface SegmentEntity {
   id: string
@@ -9,6 +29,12 @@ export interface SegmentEntity {
   a: Vec2
   b: Vec2
   name?: string
+  /**
+   * Present on periodic barrier gates: the same segment shape as a parent
+   * segment obstacle, but its collision state is driven by this schedule.
+   * Absent on ordinary static segments/walls.
+   */
+  gate?: GateConfig
 }
 
 /** A solid disc. The exit is a disc too, but it absorbs instead of reflecting. */
@@ -51,7 +77,7 @@ export interface Level {
   name: string
   version: number
   description: string
-  tag: 'direct' | 'bank' | 'dense'
+  tag: 'direct' | 'bank' | 'dense' | 'gates'
   table: Table
   emitter: EmitterSettings
 }
@@ -81,6 +107,11 @@ export interface ContactRecord {
   exactTests: number
   /** Candidate entities visited by the broad phase. */
   broadPhaseCandidates: number
+  /**
+   * Absolute gate-clock time of the contact (`state.time + clockOffset`).
+   * For gate hits this is the instant whose phase decides open/closed.
+   */
+  clockTime?: number
 }
 
 export interface UndeterminedCandidate {
@@ -108,10 +139,20 @@ export interface SolverStats {
   exactTests: number
   broadPhaseCandidates: number
   events: number
+  /** Number of gate switch instants the event loop synced through (grouped). */
+  gateSwitches: number
 }
 
 export interface SimState {
+  /** Flight-elapsed physical time since this shot's launch (seconds). */
   time: number
+  /**
+   * Absolute gate-clock value at flight time 0, i.e. the chosen launch moment
+   * t* on the shared table clock. Gate phase is evaluated at
+   * `clockOffset + time`, never at a wall-clock page time, so save/restore and
+   * retry keep the table-wide gate clock instead of restarting periods.
+   */
+  clockOffset: number
   pos: Vec2
   vel: Vec2
   status: SimStatus
@@ -174,6 +215,14 @@ export interface SaveRecord {
   emitter: EmitterSettings
   state: SimState
   options: EngineOptions
+  /**
+   * Absolute gate-clock launch moment carried at save time (mirrors
+   * `state.clockOffset`). Together with `state.time` and the frozen table's
+   * gate phases this restores the exact absolute phase after page reload.
+   */
+  clockOffset?: number
+  /** Absolute gate-clock time at the saved instant (`clockOffset + state.time`). */
+  absoluteTime?: number
   /** Explicit flag: persisting a static layout is rejected because a shot snapshots the table at start. */
   snapshotFrozen: true
 }
@@ -231,6 +280,7 @@ export function cloneEmitter(emitter: EmitterSettings): EmitterSettings {
 export function cloneSimState(state: SimState): SimState {
   return {
     time: state.time,
+    clockOffset: state.clockOffset ?? 0,
     pos: { ...state.pos },
     vel: { ...state.vel },
     status: state.status,

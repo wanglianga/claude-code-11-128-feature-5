@@ -24,6 +24,15 @@ import { distanceSq, length } from './geometry'
 import type { RayHit } from './intersect'
 import { isSegmentEntity } from './types'
 import { insideEntity, rayDisc, raySegment, reflect } from './intersect'
+import {
+  GATE_EVENT_EPS,
+  findGateJam,
+  gateSegments,
+  isGateOpenAtSegment,
+  nextGateSwitch,
+  switchesAt,
+  validateGateConfig,
+} from './gates'
 
 export interface Engine {
   table: Table
@@ -62,16 +71,17 @@ export function createEngine(
   return engine
 }
 
-export function createInitialState(position: Vec2, velocity: Vec2): SimState {
+export function createInitialState(position: Vec2, velocity: Vec2, clockOffset = 0): SimState {
   return {
     time: 0,
+    clockOffset,
     pos: { x: position.x, y: position.y },
     vel: { x: velocity.x, y: velocity.y },
     status: 'flying',
     contacts: [],
     nextContactIndex: 0,
     undetermined: null,
-    stats: { exactTests: 0, broadPhaseCandidates: 0, events: 0 },
+    stats: { exactTests: 0, broadPhaseCandidates: 0, events: 0, gateSwitches: 0 },
     skipEntityId: null,
     skipAtTime: -Infinity,
     skipWindow: ZERO_TIME_EPS,
@@ -94,6 +104,22 @@ export interface NextContactResult {
   candidates: number
 }
 
+export interface FindContactOptions {
+  /**
+   * Only accept hits whose ray parameter (flight seconds from `state.pos`) is
+   * within this horizon. Used by the gate event loop to stay inside one
+   * constant-state calendar segment.
+   */
+  horizon?: number
+  /**
+   * Gate segment ids that are closed (solid mirrors) for the upcoming
+   * interval. Gate entities absent from this set are open and skipped. When
+   * omitted, every segment — including gates — is tested as a static surface
+   * (legacy direct-query behaviour).
+   */
+  solidGateIds?: ReadonlySet<string>
+}
+
 /**
  * Exact next-contact query. Every entity that the broad phase considers
  * possible is tested with an analytic ray/surface solve, so a fast marble can
@@ -108,13 +134,18 @@ export function findNextContact(
   table: Table,
   state: SimState,
   index: BroadPhaseIndex,
+  options: FindContactOptions = {},
 ): NextContactResult {
   const origin = state.pos
   const vel = state.vel
   if (vel.x === 0 && vel.y === 0) {
     return { next: null, undetermined: null, exactTests: 0, candidates: 0 }
   }
-  const horizon = computeHorizon(table, origin, vel)
+  const fullHorizon = computeHorizon(table, origin, vel)
+  const horizon =
+    options.horizon !== undefined && Number.isFinite(options.horizon)
+      ? Math.min(fullHorizon, Math.max(0, options.horizon))
+      : fullHorizon
   const broad = index.candidates(origin, vel, horizon)
   let exactTests = 0
   const real: HitCandidate[] = []
@@ -132,6 +163,16 @@ export function findNextContact(
   }
 
   for (const entity of broad) {
+    // Time-varying gates: inside a calendar segment their state is constant;
+    // open gates simply do not exist for collision in this interval.
+    if (
+      isSegmentEntity(entity) &&
+      entity.gate &&
+      options.solidGateIds &&
+      !options.solidGateIds.has(entity.id)
+    ) {
+      continue
+    }
     exactTests += 1
     const hit = solveEntity(entity, origin, vel)
     if (!hit) continue
@@ -139,6 +180,10 @@ export function findNextContact(
     // re-detections of the surface we are standing on.
     if (hit.t < -ZERO_TIME_EPS) continue
     if (hit.t < 0) hit.t = 0
+    // The event loop only asks for contacts inside the current segment.
+    if (options.horizon !== undefined && hit.t > options.horizon + CONTACT_TIME_TOLERANCE) {
+      continue
+    }
     if (skipEntityId === entity.id) {
       excluded.push({ entity, hit, recontact: true })
       continue
@@ -262,20 +307,48 @@ export function advanceBy(engine: Engine, dt: number): AdvanceResult {
 
   const budget = engine.options.maxContactsPerTick
   const targetTime = state.time + dt
+  const targetClock = targetTime + state.clockOffset
+  const gates = gateSegments(engine.table)
   let lastContact: ContactRecord | null = null
   let contactsThisTick = 0
+  let eventIterations = 0
 
   while (true) {
     const remaining = targetTime - state.time
     if (remaining <= ZERO_TIME_EPS) {
       // Finish the quantum without losing the sub-epsilon remainder. The
-      // render loop never decides physics; only fixed quanta do.
+      // render loop never decides physics; only fixed quanta do. A switch sync
+      // may have anchored state.time to an exact event a hair past the quantum
+      // target in float, so never move the clock backwards.
       if (remaining > 0) state.pos = pointAhead(state.pos, state.vel, remaining)
-      state.time = targetTime
+      state.time = Math.max(state.time, targetTime)
       return { contact: lastContact, undetermined: null }
     }
 
-    const result = findNextContact(engine.table, state, engine.index)
+    const clockNow = state.time + state.clockOffset
+
+    // Compare the next spatial contact (resolved below) against the next
+    // relevant gate state change. The union of all gate switch instants splits
+    // the timeline into calendar segments inside which every gate's open/closed
+    // state is constant, so the contact query can be horizon-capped and only
+    // closed gates are offered as solid surfaces.
+    const nextSw = gates.length > 0 ? nextGateSwitch(gates, clockNow) : null
+    const switchWithinTarget = nextSw !== null && nextSw.time <= targetClock + GATE_EVENT_EPS
+    const segmentEndClock = switchWithinTarget && nextSw ? nextSw.time : targetClock
+    const segmentHorizon = Math.max(0, segmentEndClock - clockNow)
+
+    // Gates closed at the segment start are mirrors for the whole interval.
+    // The snapped predicate absorbs ~1e-15 drift from quantum accumulation so
+    // a gate that just switched open at the boundary is not treated as solid.
+    const solidGateIds = new Set<string>()
+    for (const gate of gates) {
+      if (!isGateOpenAtSegment(gate.gate!, clockNow)) solidGateIds.add(gate.id)
+    }
+
+    const result = findNextContact(engine.table, state, engine.index, {
+      horizon: segmentHorizon,
+      solidGateIds,
+    })
     // The re-contact exclusion is released by the next query automatically
     // (findNextContact drops it as soon as the marble has left the surface),
     // so no unconditional clearing happens here.
@@ -289,7 +362,50 @@ export function advanceBy(engine: Engine, dt: number): AdvanceResult {
       state.undetermined = result.undetermined
       return { contact: lastContact, undetermined: result.undetermined }
     }
+
+    const contactT = result.next?.hit.t ?? null
+    const contactTiedToSwitch =
+      nextSw !== null &&
+      switchWithinTarget &&
+      contactT !== null &&
+      Math.abs(contactT - segmentHorizon) <= CONTACT_TIME_TOLERANCE
+    const contactBeyondSegment =
+      contactT !== null && contactT > segmentHorizon + CONTACT_TIME_TOLERANCE
+
+    // A gate switch is the next event when no spatial contact occurs inside
+    // the current segment, or when a contact is tied with the switch instant.
+    // Rule at equal timestamps: apply ALL gate state changes first, then
+    // adjudicate the ball contact. This is also where a door closing on a
+    // marble exactly inside its segment becomes "jammed, undetermined".
+    if (
+      nextSw !== null &&
+      switchWithinTarget &&
+      (contactT === null || contactTiedToSwitch || contactBeyondSegment)
+    ) {
+      const delta = nextSw.time - clockNow
+      if (delta > ZERO_TIME_EPS) {
+        state.pos = pointAhead(state.pos, state.vel, delta)
+        state.time = nextSw.time - state.clockOffset
+      }
+      const at = switchesAt(engine.table, nextSw.time)
+      state.stats.gateSwitches += at.length
+      const jam = findGateJam(engine.table, state, at)
+      if (jam) {
+        state.status = 'undetermined'
+        state.undetermined = jam
+        return { contact: lastContact, undetermined: jam }
+      }
+      eventIterations += 1
+      if (eventIterations > 100000) {
+        state.status = 'contact-limit'
+        state.limitReason = '门控事件循环超过安全阀（不属于物理模型）'
+        return { contact: lastContact, undetermined: null }
+      }
+      continue
+    }
+
     if (!result.next) {
+      // No contact and no gate switch before this quantum boundary: coast.
       // Closed tables always produce a wall hit within the horizon; this
       // branch only guards numerical corner cases.
       state.pos = pointAhead(state.pos, state.vel, remaining)
@@ -340,6 +456,7 @@ export function advanceBy(engine: Engine, dt: number): AdvanceResult {
       success,
       exactTests: result.exactTests,
       broadPhaseCandidates: result.candidates,
+      clockTime: state.time + state.clockOffset,
     }
     state.contacts.push(contact)
     state.nextContactIndex += 1
@@ -391,6 +508,10 @@ export function validateLaunch(
     if (entity.kind === 'disc' || entity.kind === 'segment') {
       const entityProblem = validateEntity(entity)
       if (entityProblem) errors.push(entityProblem)
+      if (isSegmentEntity(entity) && entity.gate) {
+        const gateProblem = validateGateConfig(entity.gate)
+        if (gateProblem) errors.push(`挡门「${labelOf(entity)}」：${gateProblem}`)
+      }
     }
     if (insideEntity(pos, entity)) {
       errors.push(`发射点位于实体「${labelOf(entity)}」内部或其边界上`)

@@ -7,7 +7,7 @@ describe('seed levels', () => {
   for (const solution of REFERENCE_SOLUTIONS) {
     it(`${solution.levelId} reaches the exit with the documented solution`, () => {
       const level = levels.find((l) => l.id === solution.levelId)!
-      const started = startShot({ level })
+      const started = startShot({ level, launchClock: solution.launchClock ?? 0 })
       expect(started.ok).toBe(true)
       const session = started.session!
       let guard = 0

@@ -41,6 +41,8 @@ export function App() {
             status: lab.snapshot.status,
             contacts: lab.snapshot.contacts,
             undetermined: lab.snapshot.undetermined,
+            time: lab.snapshot.time,
+            clockOffset: lab.snapshot.clockOffset ?? 0,
           }
         : null,
     [lab.snapshot],
@@ -116,6 +118,7 @@ export function App() {
             selection={lab.selection}
             editMode={lab.editMode}
             showGrid={lab.showGrid}
+            gateClockDraft={lab.launchClock}
             frozenMismatch={lab.frozenMismatch}
             running={lab.running}
             onSelection={lab.setSelection}
@@ -125,6 +128,7 @@ export function App() {
             onUpdateObstacle={lab.updateObstacleDraft}
             onMoveExit={lab.moveExit}
             onCreateSegment={lab.createSegment}
+            onCreateGate={lab.createGate}
             onCreateDisc={lab.createDisc}
             onAdvanceFrames={lab.advanceFrames}
           />
@@ -146,6 +150,7 @@ export function App() {
           tickSeconds={lab.tickSeconds}
           broadPhase={lab.broadPhase}
           speed={lab.speed}
+          launchClock={lab.launchClock}
           saves={lab.saves}
           comparison={lab.comparison}
           phase={lab.phase}
@@ -158,6 +163,7 @@ export function App() {
           onDescription={lab.setDescription}
           onSetEmitter={lab.setEmitterDraft}
           onUpdateObstacle={lab.updateObstacleDraft}
+          onSetGateConfig={lab.setGateConfigDraft}
           onMoveExit={lab.moveExit}
           onDeleteSelected={lab.deleteSelected}
           onSetEditMode={lab.setEditMode}
@@ -165,6 +171,8 @@ export function App() {
           onSetBroadPhase={lab.setBroadPhase}
           onSetSpeed={lab.setSpeed}
           onSetTick={lab.setTickSeconds}
+          onSetLaunchClock={lab.setLaunchClock}
+          onLaunch={lab.launch}
           onCompare={lab.runComparison}
           onSave={lab.saveShot}
           onRestore={lab.restoreSave}

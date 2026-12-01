@@ -90,7 +90,87 @@ function denseTable(): Table {
 export const DIRECT_LEVEL_ID = 'level-direct'
 export const BANK_LEVEL_ID = 'level-bank'
 export const DENSE_LEVEL_ID = 'level-dense'
+export const GATE_LEVEL_ID = 'level-gates'
 export const EMPTY_LEVEL_ID = 'level-empty'
+
+/**
+ * 4) Periodic gates demo. All four gates are vertical segment barriers on the
+ * same horizontal corridor (emitter (80,300), angle 0, speed 200), so the
+ * launch angle is fixed and only the absolute launch moment t* changes the
+ * verdict at each gate's hit phase.
+ *
+ *   G1  x=280  travel 1.00s   T=4   φ=0   open [1,3)   (题面样例同构：t*=0→命中门钟1 开；
+ *                                                        t*=2→门钟3 关门同刻夹球；t*=2.5→门钟3.5 关)
+ *   G2  x=440  travel 1.80s   T=3   φ=1   open [0.5,2.5)（异周期；t*=1.7 时门钟3.5 恰关门夹球）
+ *   G3  x=600  travel 2.60s   T=5   φ=0   open [0,3)   （第三种周期；t*=0.4 时门钟3 恰关门夹球）
+ *   G4  x=800  travel 3.60s   T=0.5 φ=0   open [0,0.2)  （远处快速闪门，每个周期切换两次）
+ *
+ * At t*=0 every gate is open at the arrival instant and the marble reaches the
+ * exit at (880,300); the same angle at other t* yields pass / mirror bounce /
+ * jammed-undetermined outcomes (see the timing card scan table).
+ */
+const gateTable: Table = {
+  width: 960,
+  height: 600,
+  exit: { center: { x: 880, y: 300 }, radius: 32 },
+  obstacles: [
+    {
+      id: 'gate-canon',
+      kind: 'segment',
+      name: '①基准门 T4',
+      a: { x: 280, y: 205 },
+      b: { x: 280, y: 395 },
+      gate: { period: 4, phase: 0, openStart: 1, openEnd: 3 },
+    },
+    {
+      id: 'gate-period3',
+      kind: 'segment',
+      name: '②异周期门 T3',
+      a: { x: 440, y: 205 },
+      b: { x: 440, y: 395 },
+      gate: { period: 3, phase: 1, openStart: 0.5, openEnd: 2.5 },
+    },
+    {
+      id: 'gate-period5',
+      kind: 'segment',
+      name: '③长周期门 T5',
+      a: { x: 600, y: 205 },
+      b: { x: 600, y: 395 },
+      gate: { period: 5, phase: 0, openStart: 0, openEnd: 3 },
+    },
+    {
+      id: 'gate-fast',
+      kind: 'segment',
+      name: '④远处快闪门 T0.5',
+      a: { x: 800, y: 205 },
+      b: { x: 800, y: 395 },
+      gate: { period: 0.5, phase: 0, openStart: 0, openEnd: 0.2 },
+    },
+  ],
+}
+
+const gateEmitter: EmitterSettings = {
+  x: 80,
+  y: 300,
+  angleDeg: 0,
+  speed: 200,
+}
+
+/** Launch moments used by the timing card scan and by tests (same angle). */
+export const GATE_DEMO_LAUNCH_TIMES: number[] = [0, 0.4, 1, 1.7, 2, 2.5, 3, 4, 5]
+
+export function createGateLevel(): Level {
+  return {
+    id: GATE_LEVEL_ID,
+    name: '时序挡门',
+    version: 1,
+    tag: 'gates',
+    description:
+      '四扇周期挡门共享一条水平走廊、同一发射角：① T=4 φ=0 开启[1,3)（与题面 x=5 样例同构）；② T=3 φ=1 开启[0.5,2.5)；③ T=5 开启[0,3)；④ 远处 T=0.5 快速闪门。在右侧「门控时序」卡片指定发射门钟 t* 并查看时刻扫描：t*=0 全部门开、直达出口；t*=2 / 1.7 / 0.4 分别在三扇门的关门同刻夹球未定；t*=2.5 被①号关闭镜面反射。门开时真的不参与碰撞，不是静态墙闪灯。',
+    table: cloneTable(gateTable),
+    emitter: cloneEmitter(gateEmitter),
+  }
+}
 
 export function createSeedLevels(): Level[] {
   return [
@@ -124,6 +204,7 @@ export function createSeedLevels(): Level[] {
       table: denseTable(),
       emitter: cloneEmitter(bankEmitter),
     },
+    createGateLevel(),
   ]
 }
 
@@ -166,6 +247,8 @@ export interface LevelSolution {
   speed: number
   expectedBounces: number
   expectedExit: boolean
+  /** Absolute gate-clock launch moment t* (only meaningful for gate levels). */
+  launchClock?: number
 }
 
 /** Reference launches verified in unit tests. */
@@ -185,5 +268,15 @@ export const REFERENCE_SOLUTIONS: LevelSolution[] = [
     speed: 700,
     expectedBounces: 1,
     expectedExit: true,
+  },
+  {
+    // t*=0: every periodic gate is open at its arrival phase.
+    levelId: GATE_LEVEL_ID,
+    position: { x: 80, y: 300 },
+    angleDeg: 0,
+    speed: 200,
+    expectedBounces: 0,
+    expectedExit: true,
+    launchClock: 0,
   },
 ]

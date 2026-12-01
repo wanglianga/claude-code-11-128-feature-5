@@ -1,6 +1,7 @@
-import type { ContactRecord, EmitterSettings, Table, UndeterminedInfo } from '../physics/types'
+import type { ContactRecord, EmitterSettings, SegmentEntity, Table, UndeterminedInfo } from '../physics/types'
 import type { Vec2 } from '../physics/geometry'
 import { isSegmentEntity } from '../physics/types'
+import { isGateOpenAt, nextGateSwitch } from '../physics/gates'
 
 export interface Selection {
   type: 'segment' | 'disc' | 'exit' | 'emitter' | 'none'
@@ -11,6 +12,12 @@ export interface ViewModel {
   table: Table
   emitter: EmitterSettings
   editMode: boolean
+  /**
+   * Absolute gate-clock used to render periodic gate state. During a shot this
+   * is the live `state.time + clockOffset`; in the editor it is the planned
+   * launch moment t* draft.
+   */
+  gateClock: number
   /** Present once a shot exists. Always rendered from the frozen snapshot. */
   shot: {
     pos: Vec2
@@ -37,6 +44,10 @@ const COLORS = {
   wallGlow: 'rgba(84,100,138,0.35)',
   segment: '#f0b355',
   segmentGlow: 'rgba(240,179,85,0.18)',
+  gateOpen: '#34d399',
+  gateOpenGlow: 'rgba(52,211,153,0.22)',
+  gateClosed: '#fb923c',
+  gateClosedGlow: 'rgba(251,146,60,0.22)',
   disc: '#ee7c68',
   discGlow: 'rgba(238,124,104,0.18)',
   exit: '#a78bfa',
@@ -107,11 +118,16 @@ export function drawScene(
 
   // Boundary walls + obstacles + exit.
   drawWalls(ctx, table)
-  for (const obstacle of table.obstacles) {
+  for (const [index, obstacle] of table.obstacles.entries()) {
     const selected = view.selection.type === obstacle.kind && view.selection.id === obstacle.id
     const hovered = view.hoverId === obstacle.id
-    if (isSegmentEntity(obstacle)) drawSegment(ctx, obstacle, selected, hovered, view.showHandles)
-    else drawDisc(ctx, obstacle, selected, hovered, view.showHandles)
+    if (isSegmentEntity(obstacle) && obstacle.gate) {
+      drawGate(ctx, obstacle, index + 1, view.gateClock, selected, hovered, view.showHandles)
+    } else if (isSegmentEntity(obstacle)) {
+      drawSegment(ctx, obstacle, selected, hovered, view.showHandles)
+    } else {
+      drawDisc(ctx, obstacle, selected, hovered, view.showHandles)
+    }
   }
   drawExit(ctx, view, table)
 
@@ -194,6 +210,141 @@ function drawSegment(
     drawHandle(ctx, seg.b, selected ? COLORS.selection : '#f5d79a')
   }
   ctx.restore()
+}
+
+/**
+ * Periodic gate rendering. The visual state is driven by the SAME absolute
+ * clock used by the physics: closed gates are solid orange mirror barriers
+ * with hatch marks; open gates are faint emerald dashed outlines (no
+ * collision). A pill label shows the phase and the countdown to the next
+ * switch, so the changing path is visible rather than a decorative blink.
+ */
+function drawGate(
+  ctx: CanvasRenderingContext2D,
+  gate: SegmentEntity,
+  seq: number,
+  clock: number,
+  selected: boolean,
+  hovered: boolean,
+  handles: boolean,
+): void {
+  const cfg = gate.gate
+  if (!cfg) return
+  const open = isGateOpenAt(cfg, clock)
+  const next = nextGateSwitch([gate], clock)
+  const countdown = next ? Math.max(0, next.time - clock) : null
+  const stateColor = open ? COLORS.gateOpen : COLORS.gateClosed
+  const glow = open ? COLORS.gateOpenGlow : COLORS.gateClosedGlow
+  const lineColor = selected ? COLORS.selection : hovered ? '#ffe2b0' : stateColor
+  const segLen = Math.hypot(gate.b.x - gate.a.x, gate.b.y - gate.a.y) || 1
+  const abxAll = gate.b.x - gate.a.x
+  const abyAll = gate.b.y - gate.a.y
+
+  ctx.save()
+  ctx.lineCap = 'round'
+
+  if (open) {
+    // Open: passable — dashed ghost line plus endpoint posts only.
+    ctx.strokeStyle = selected ? COLORS.selection : stateColor
+    ctx.globalAlpha = selected ? 0.95 : 0.55
+    ctx.lineWidth = selected ? 5 : 3
+    ctx.setLineDash([10, 9])
+    ctx.shadowColor = glow
+    ctx.shadowBlur = 6
+    ctx.beginPath()
+    ctx.moveTo(gate.a.x, gate.a.y)
+    ctx.lineTo(gate.b.x, gate.b.y)
+    ctx.stroke()
+    ctx.setLineDash([])
+    ctx.globalAlpha = 1
+  } else {
+    // Closed: solid mirror segment with barrier hatch marks.
+    ctx.strokeStyle = lineColor
+    ctx.lineWidth = selected ? 8 : 6
+    ctx.shadowColor = glow
+    ctx.shadowBlur = selected ? 16 : 9
+    ctx.beginPath()
+    ctx.moveTo(gate.a.x, gate.a.y)
+    ctx.lineTo(gate.b.x, gate.b.y)
+    ctx.stroke()
+    ctx.shadowBlur = 0
+    // Hatch ticks perpendicular to the segment.
+    const nx = -abyAll / segLen
+    const ny = abxAll / segLen
+    ctx.strokeStyle = 'rgba(10,15,30,0.55)'
+    ctx.lineWidth = 2
+    const ticks = Math.max(2, Math.floor(segLen / 20))
+    for (let i = 1; i < ticks; i += 1) {
+      const u = i / ticks
+      const cx = gate.a.x + abxAll * u
+      const cy = gate.a.y + abyAll * u
+      ctx.beginPath()
+      ctx.moveTo(cx - nx * 6, cy - ny * 6)
+      ctx.lineTo(cx + nx * 6, cy + ny * 6)
+      ctx.stroke()
+    }
+  }
+
+  // Endpoint posts (also the drag handles when editing).
+  drawHandle(ctx, gate.a, selected ? COLORS.selection : stateColor, handles ? 7 : 4.5)
+  drawHandle(ctx, gate.b, selected ? COLORS.selection : stateColor, handles ? 7 : 4.5)
+  if (handles && selected) {
+    drawHandle(ctx, gate.a, COLORS.selection)
+    drawHandle(ctx, gate.b, COLORS.selection)
+  }
+
+  // Compact state pill just above the segment midpoint. The full schedule
+  // (T/φ/interval) lives in the sidebar timing card; the canvas only needs
+  // the live state and countdown so neighbouring gates never overlap.
+  const mx = (gate.a.x + gate.b.x) / 2
+  const my = (gate.a.y + gate.b.y) / 2
+  const lx = mx
+  const ly = my - 18
+  const stateText = open ? '开' : '关'
+  const countdownText = countdown === null ? '' : ` ${countdown.toFixed(2)}s`
+  const label = `G${seq} ${stateText}${countdownText}`
+  ctx.font = '600 11px "Noto Sans SC Variable", "Noto Sans SC", ui-sans-serif, system-ui, sans-serif'
+  const textW = ctx.measureText(label).width
+  const padX = 7
+  const pillH = 18
+  ctx.fillStyle = 'rgba(7,11,20,0.85)'
+  roundRect(ctx, lx - textW / 2 - padX, ly - pillH / 2, textW + padX * 2, pillH, 6)
+  ctx.fill()
+  ctx.strokeStyle = stateColor
+  ctx.globalAlpha = 0.75
+  ctx.lineWidth = 1
+  roundRect(ctx, lx - textW / 2 - padX, ly - pillH / 2, textW + padX * 2, pillH, 6)
+  ctx.stroke()
+  ctx.globalAlpha = 1
+  ctx.fillStyle = stateColor
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText(label, lx, ly + 0.5)
+  // Full name on a second tiny line under the pill when there is room.
+  if (gate.name) {
+    ctx.font = '500 9.5px "Noto Sans SC Variable", "Noto Sans SC", ui-sans-serif, sans-serif'
+    ctx.fillStyle = 'rgba(219,228,245,0.75)'
+    ctx.fillText(gate.name, lx, ly + 15)
+  }
+  ctx.restore()
+}
+
+function roundRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  const rr = Math.min(r, w / 2, h / 2)
+  ctx.beginPath()
+  ctx.moveTo(x + rr, y)
+  ctx.arcTo(x + w, y, x + w, y + h, rr)
+  ctx.arcTo(x + w, y + h, x, y + h, rr)
+  ctx.arcTo(x, y + h, x, y, rr)
+  ctx.arcTo(x, y, x + w, y, rr)
+  ctx.closePath()
 }
 
 function drawDisc(

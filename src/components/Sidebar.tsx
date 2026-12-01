@@ -1,11 +1,13 @@
 import { useState } from 'react'
-import type { Level, SaveRecord, SimState, UndeterminedInfo } from '../physics/types'
+import type { GateConfig, Level, SaveRecord, SimState, UndeterminedInfo } from '../physics/types'
 import { isSegmentEntity, isDiscEntity } from '../physics/types'
 import type { Selection } from '../render/draw'
 import type { ComparisonReport } from '../physics/diagnostics'
 import type { EditMode, SpeedPreset } from '../state/useLab'
 import { NumberField, TextField } from './fields'
+import { GateCard } from './GateCard'
 import { validateEntity } from '../physics/engine'
+import { defaultGateConfig, validateGateConfig } from '../physics/gates'
 
 interface SidebarProps {
   level: Level
@@ -16,6 +18,7 @@ interface SidebarProps {
   tickSeconds: number
   broadPhase: 'scan' | 'bvh'
   speed: SpeedPreset
+  launchClock: number
   saves: SaveRecord[]
   comparison: ComparisonReport | null
   phase: string
@@ -28,6 +31,7 @@ interface SidebarProps {
   onDescription: (description: string) => void
   onSetEmitter: (patch: Record<string, unknown>) => void
   onUpdateObstacle: (id: string, patch: Record<string, unknown>) => void
+  onSetGateConfig: (id: string, cfg: GateConfig | null | Partial<GateConfig>) => void
   onMoveExit: (center: { x: number; y: number }, radius?: number) => void
   onDeleteSelected: () => void
   onSetEditMode: (mode: EditMode) => void
@@ -35,6 +39,8 @@ interface SidebarProps {
   onSetBroadPhase: (mode: 'scan' | 'bvh') => void
   onSetSpeed: (speed: SpeedPreset) => void
   onSetTick: (tick: number) => void
+  onSetLaunchClock: (t: number) => void
+  onLaunch: () => void
   onCompare: (level: Level) => void
   onSave: (label: string) => void
   onRestore: (id: string) => void
@@ -49,18 +55,31 @@ export function Sidebar(props: SidebarProps) {
   const { level, selection } = props
   const selectedObstacle =
     selection.id ? level.table.obstacles.find((o) => o.id === selection.id) ?? null : null
+  const hasGates = level.table.obstacles.some((o) => isSegmentEntity(o) && Boolean(o.gate))
   const [saveLabel, setSaveLabel] = useState('')
   const [editingName, setEditingName] = useState(false)
   const issues: string[] = []
   if (selectedObstacle) {
     const problem = validateEntity(selectedObstacle)
     if (problem) issues.push(problem)
+    if (isSegmentEntity(selectedObstacle) && selectedObstacle.gate) {
+      const gateProblem = validateGateConfig(selectedObstacle.gate)
+      if (gateProblem) issues.push(gateProblem)
+    }
   }
 
   return (
     <aside className="sidebar">
       <LevelCard {...props} editingName={editingName} setEditingName={setEditingName} />
       <EmitterCard {...props} />
+      {hasGates && (
+        <GateCard
+          level={level}
+          launchClock={props.launchClock}
+          onSetLaunchClock={props.onSetLaunchClock}
+          onLaunch={props.onLaunch}
+        />
+      )}
       <SelectedCard
         {...props}
         selectedObstacle={selectedObstacle}
@@ -140,6 +159,9 @@ function LevelCard({
         <button className={`tool ${editMode === 'add-segment' ? 'active' : ''}`} onClick={() => onSetEditMode('add-segment')}>
           新线段
         </button>
+        <button className={`tool gate-tool ${editMode === 'add-gate' ? 'active' : ''}`} onClick={() => onSetEditMode('add-gate')}>
+          周期挡门
+        </button>
         <button className={`tool ${editMode === 'add-disc' ? 'active' : ''}`} onClick={() => onSetEditMode('add-disc')}>
           新圆盘
         </button>
@@ -199,6 +221,7 @@ function SelectedCard({
   selectedObstacle,
   issues,
   onUpdateObstacle,
+  onSetGateConfig,
   onMoveExit,
   onDeleteSelected,
   onSetEditMode,
@@ -240,10 +263,13 @@ function SelectedCard({
     )
   }
   if (isSegmentEntity(selectedObstacle)) {
+    const gate = selectedObstacle.gate
     return (
       <Card
-        title="选中：线段"
-        extra={<span className="pill warn">实心线段</span>}
+        title={gate ? '选中：周期挡门' : '选中：线段'}
+        extra={
+          gate ? <span className="pill gate-pill">周期门控</span> : <span className="pill warn">实心线段</span>
+        }
       >
         <div className="field-grid">
           <NumberField label="端点 A · x" value={selectedObstacle.a.x} step={10} min={0} max={level.table.width} onChange={(v) => onUpdateObstacle(selectedObstacle.id, { a: { ...selectedObstacle.a, x: v } })} />
@@ -251,6 +277,18 @@ function SelectedCard({
           <NumberField label="端点 B · x" value={selectedObstacle.b.x} step={10} min={0} max={level.table.width} onChange={(v) => onUpdateObstacle(selectedObstacle.id, { b: { ...selectedObstacle.b, x: v } })} />
           <NumberField label="端点 B · y" value={selectedObstacle.b.y} step={10} min={0} max={level.table.height} onChange={(v) => onUpdateObstacle(selectedObstacle.id, { b: { ...selectedObstacle.b, y: v } })} />
         </div>
+
+        {gate ? (
+          <GateEditor gate={gate} onChange={(patch) => onSetGateConfig(selectedObstacle.id, patch)} onDisable={() => onSetGateConfig(selectedObstacle.id, null)} />
+        ) : (
+          <div className="hrow">
+            <button className="btn small" onClick={() => onSetGateConfig(selectedObstacle.id, defaultGateConfig())}>
+              设为周期挡门
+            </button>
+            <span className="tiny">附加 T / φ / 开启区间后，门会按绝对门钟真实开/关。</span>
+          </div>
+        )}
+
         {issues.map((issue) => (
           <div key={issue} className="reason">{issue}</div>
         ))}
@@ -445,6 +483,40 @@ function UndeterminedBlock({ undetermined }: { undetermined: UndeterminedInfo })
   )
 }
 
+function GateEditor({
+  gate,
+  onChange,
+  onDisable,
+}: {
+  gate: GateConfig
+  onChange: (patch: Partial<GateConfig>) => void
+  onDisable: () => void
+}) {
+  const problem = validateGateConfig(gate)
+  return (
+    <div className="gate-editor">
+      <div className="section-title">周期门控参数（绝对物理时间）</div>
+      <div className="field-grid">
+        <NumberField label="周期 T" value={gate.period} step={0.5} min={0.1} max={120} unit="s" onChange={(v) => onChange({ period: v })} />
+        <NumberField label="相位 φ" value={gate.phase} step={0.25} min={-120} max={120} unit="s" onChange={(v) => onChange({ phase: v })} />
+        <NumberField label="开启起点 a" value={gate.openStart} step={0.25} min={0} max={gate.period} unit="s" onChange={(v) => onChange({ openStart: v })} />
+        <NumberField label="开启终点 b" value={gate.openEnd} step={0.25} min={0} max={gate.period} unit="s" onChange={(v) => onChange({ openEnd: v })} />
+      </div>
+      <div className="tiny gate-interval-hint">
+        判定 <code>mod(t − φ, T)</code> ∈ [<b>{gate.openStart}</b>, <b>{gate.openEnd}</b>) 时开启（左闭右开）；
+        t 为门钟绝对时间。例：T=4、φ=0、[1,3) 时，门钟 t=5（相位 1）开、t=7.5（相位 3.5）关、t=7（相位 3）恰在关闭同刻。
+      </div>
+      {problem && <div className="reason">{problem}</div>}
+      <div className="hrow">
+        <button className="btn small ghost danger-text" onClick={onDisable}>取消门控（变回普通线段）</button>
+      </div>
+      <div className="help">
+        调整门控参数会升级关卡版本：进行中的试玩仍用冻结门表；点「发射」才以新周期开新局。「重开本局」保留同一门钟锚点，不重置全桌门钟。
+      </div>
+    </div>
+  )
+}
+
 function DiagnosticsCard({
   level,
   comparison,
@@ -631,6 +703,8 @@ function tagLabel(tag: Level['tag']): string {
       return '反弹到达'
     case 'dense':
       return '密集测试'
+    case 'gates':
+      return '周期挡门'
   }
 }
 

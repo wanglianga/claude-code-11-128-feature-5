@@ -14,6 +14,10 @@ export interface ShotView {
   status: string
   contacts: ContactRecord[]
   undetermined: UndeterminedInfo | null
+  /** Flight-elapsed physics time. */
+  time: number
+  /** Absolute gate-clock offset (launch moment t*). */
+  clockOffset: number
 }
 
 interface TableCanvasProps {
@@ -23,6 +27,8 @@ interface TableCanvasProps {
   selection: Selection
   editMode: EditMode
   showGrid: boolean
+  /** Gate clock used for editor-time gate rendering (the planned launch t*). */
+  gateClockDraft: number
   frozenMismatch: string | null
   onSelection: (selection: Selection) => void
   onSetEditMode: (mode: EditMode) => void
@@ -31,6 +37,7 @@ interface TableCanvasProps {
   onUpdateObstacle: (id: string, patch: Record<string, unknown>) => void
   onMoveExit: (center: Vec2, radius?: number) => void
   onCreateSegment: (a: Vec2, b: Vec2) => void
+  onCreateGate: (a: Vec2, b: Vec2) => void
   onCreateDisc: (center: Vec2, radius: number) => void
   onAdvanceFrames: (deltaMs: number) => void
   running: boolean
@@ -56,6 +63,7 @@ export function TableCanvas(props: TableCanvasProps) {
     selection,
     editMode,
     showGrid,
+    gateClockDraft,
     frozenMismatch,
     onSelection,
     onSetEditMode,
@@ -64,6 +72,7 @@ export function TableCanvas(props: TableCanvasProps) {
     onUpdateObstacle,
     onMoveExit,
     onCreateSegment,
+    onCreateGate,
     onCreateDisc,
     onAdvanceFrames,
     running,
@@ -99,6 +108,9 @@ export function TableCanvas(props: TableCanvasProps) {
 
   const layout = computeLayout(size.width, size.height, level.table, Math.min(window.devicePixelRatio || 1, 2))
 
+  const hasGates = level.table.obstacles.some((o) => isSegmentEntity(o) && Boolean(o.gate))
+  const gateClockNow = shot ? shot.time + shot.clockOffset : gateClockDraft
+
   // Rendering is display-only: no physics happens here.
   useEffect(() => {
     const canvas = canvasRef.current
@@ -113,6 +125,7 @@ export function TableCanvas(props: TableCanvasProps) {
       table: level.table,
       emitter: level.emitter,
       editMode: editMode !== 'select' && editMode !== 'move',
+      gateClock: shot ? shot.time + shot.clockOffset : gateClockDraft,
       shot: shot
         ? {
             pos: shot.pos,
@@ -133,7 +146,7 @@ export function TableCanvas(props: TableCanvasProps) {
     if (drag && (drag.kind === 'new-segment' || drag.kind === 'new-disc')) {
       drawDraft(ctx, layout, drag)
     }
-  }, [level, shot, trace, selection, showGrid, hoverId, drag, editMode, layout, size.width, size.height, frozenMismatch, cursor])
+  }, [level, shot, trace, selection, showGrid, hoverId, drag, editMode, layout, size.width, size.height, frozenMismatch, cursor, gateClockDraft])
 
   const pointerDesk = (e: React.PointerEvent<HTMLCanvasElement>): Vec2 => {
     const rect = e.currentTarget.getBoundingClientRect()
@@ -146,7 +159,7 @@ export function TableCanvas(props: TableCanvasProps) {
     e.currentTarget.setPointerCapture(e.pointerId)
     const desk = pointerDesk(e)
 
-    if (editMode === 'add-segment') {
+    if (editMode === 'add-segment' || editMode === 'add-gate') {
       setDrag({ kind: 'new-segment', start: desk, current: desk })
       return
     }
@@ -286,10 +299,17 @@ export function TableCanvas(props: TableCanvasProps) {
     if (current) {
       if (current.kind === 'new-segment') {
         if (Math.hypot(current.current.x - current.start.x, current.current.y - current.start.y) > 6) {
-          onCreateSegment(
-            { x: current.start.x, y: current.start.y },
-            { x: current.current.x, y: current.current.y },
-          )
+          if (editMode === 'add-gate') {
+            onCreateGate(
+              { x: current.start.x, y: current.start.y },
+              { x: current.current.x, y: current.current.y },
+            )
+          } else {
+            onCreateSegment(
+              { x: current.start.x, y: current.start.y },
+              { x: current.current.x, y: current.current.y },
+            )
+          }
         }
       } else if (current.kind === 'new-disc') {
         const r = Math.hypot(current.current.x - current.start.x, current.current.y - current.start.y)
@@ -345,7 +365,7 @@ export function TableCanvas(props: TableCanvasProps) {
   }
 
   const cursorStyle =
-    editMode === 'add-segment' || editMode === 'add-disc' || editMode === 'place-emitter' || editMode === 'place-exit'
+    editMode === 'add-segment' || editMode === 'add-gate' || editMode === 'add-disc' || editMode === 'place-emitter' || editMode === 'place-exit'
       ? 'crosshair'
       : drag
         ? 'grabbing'
@@ -370,6 +390,14 @@ export function TableCanvas(props: TableCanvasProps) {
         <span>{level.table.width}×{level.table.height}</span>
         <span>·</span>
         <span>1 unit = 1 px</span>
+        {hasGates && (
+          <>
+            <span>·</span>
+            <span className="gate-clock-badge" title="门控绝对物理钟：发射时刻 t* + 球路飞行时间">
+              门钟 t={gateClockNow.toFixed(2)}s{shot ? '' : `（规划 t*=${gateClockDraft.toFixed(2)}）`}
+            </span>
+          </>
+        )}
         <span>·</span>
         <b>{editModeLabel(editMode)}</b>
         {cursor && (
@@ -434,6 +462,8 @@ function editModeLabel(mode: EditMode): string {
       return '拖动'
     case 'add-segment':
       return '拖出新线段'
+    case 'add-gate':
+      return '拖出周期挡门'
     case 'add-disc':
       return '拖出新圆盘'
     case 'place-emitter':

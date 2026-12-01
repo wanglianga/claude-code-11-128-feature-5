@@ -11,6 +11,7 @@ import { createEmptyLevel, createSeedLevels, uniqueLevelTemplate } from '../leve
 import type { Selection } from '../render/draw'
 import {
   addDisc,
+  addGate,
   addSegment,
   bumpVersion,
   clampEmitter,
@@ -20,6 +21,7 @@ import {
   renameLevel,
   setEmitter,
   setExit,
+  setGateConfig,
   uniqueLevelName,
   updateObstacle,
 } from './edits'
@@ -34,7 +36,7 @@ import {
   storeProject,
 } from '../storage/db'
 
-export type EditMode = 'select' | 'move' | 'add-segment' | 'add-disc' | 'place-emitter' | 'place-exit'
+export type EditMode = 'select' | 'move' | 'add-segment' | 'add-gate' | 'add-disc' | 'place-emitter' | 'place-exit'
 export type SpeedPreset = 0.5 | 1 | 2 | 4
 export type Phase = 'ready' | 'playing' | 'paused' | 'won' | 'undetermined' | 'contact-limit'
 
@@ -53,6 +55,8 @@ interface LabState {
   tickSeconds: number
   broadPhase: 'scan' | 'bvh'
   speed: SpeedPreset
+  /** Planned absolute gate-clock launch moment t* for the next 发射. */
+  launchClock: number
   saves: SaveRecord[]
   comparison: ComparisonReport | null
   toast: Toast | null
@@ -81,6 +85,7 @@ export function useLab() {
     tickSeconds: 1 / 240,
     broadPhase: 'bvh',
     speed: 1,
+    launchClock: 0,
     saves: [],
     comparison: null,
     toast: null,
@@ -197,7 +202,7 @@ export function useLab() {
     setSessionError(null)
     setState((prev) => {
       persist(prev.levels, id)
-      return { ...prev, activeId: id, selection: { type: 'none' }, editMode: 'select', phase: 'ready', shotSummary: null }
+      return { ...prev, activeId: id, selection: { type: 'none' }, editMode: 'select', phase: 'ready', shotSummary: null, launchClock: 0 }
     })
   }, [persist])
 
@@ -269,6 +274,15 @@ export function useLab() {
   }, [mutateActive])
   const renameActive = useCallback((name: string) => mutateActive((level) => renameLevel(level, name), { bump: false }), [mutateActive])
 
+  const setLaunchClock = useCallback((launchClock: number) => {
+    if (!Number.isFinite(launchClock)) return
+    setState((prev) => ({ ...prev, launchClock: Math.max(0, launchClock) }))
+  }, [])
+
+  const setGateConfigDraft = useCallback((id: string, cfg: Parameters<typeof setGateConfig>[2]) => {
+    mutateActive((level) => setGateConfig(level, id, cfg), { bump: true })
+  }, [mutateActive])
+
   const createSegment = useCallback((a: Vec2, b: Vec2) => {
     setState((prev) => {
       const levels = prev.levels.map((level) => {
@@ -276,6 +290,21 @@ export function useLab() {
         const res = addSegment(level, a, b)
         const withId = { ...bumpVersion(res.level), _lastAdded: res.id } as Level
         return withId
+      })
+      const active = levels.find((l) => l.id === prev.activeId)!
+      const added = (active as unknown as { _lastAdded?: string })._lastAdded
+      delete (active as unknown as { _lastAdded?: string })._lastAdded
+      persist(levels, prev.activeId)
+      return { ...prev, levels, selection: added ? { type: 'segment', id: added } : prev.selection }
+    })
+  }, [persist])
+
+  const createGate = useCallback((a: Vec2, b: Vec2) => {
+    setState((prev) => {
+      const levels = prev.levels.map((level) => {
+        if (level.id !== prev.activeId) return level
+        const res = addGate(level, a, b)
+        return { ...bumpVersion(res.level), _lastAdded: res.id } as Level
       })
       const active = levels.find((l) => l.id === prev.activeId)!
       const added = (active as unknown as { _lastAdded?: string })._lastAdded
@@ -343,9 +372,10 @@ export function useLab() {
       startShot({
         level,
         options: { broadPhase: state.broadPhase, tickSeconds: state.tickSeconds },
+        launchClock: state.launchClock,
       }),
     )
-  }, [applyStart, state.activeId, state.broadPhase, state.levels, state.tickSeconds])
+  }, [applyStart, state.activeId, state.broadPhase, state.levels, state.tickSeconds, state.launchClock])
 
   const pause = useCallback(() => {
     remainderRef.current = 0
@@ -574,6 +604,7 @@ export function useLab() {
     tickSeconds: state.tickSeconds,
     broadPhase: state.broadPhase,
     speed: state.speed,
+    launchClock: state.launchClock,
     saves: state.saves,
     comparison: state.comparison,
     toast: state.toast,
@@ -607,6 +638,7 @@ export function useLab() {
     translateObstacle,
     moveExit,
     createSegment,
+    createGate,
     createDisc,
     deleteSelected,
     launch,
@@ -626,6 +658,8 @@ export function useLab() {
     setTickSeconds,
     toggleGrid,
     resetWorkspace,
+    setLaunchClock,
+    setGateConfigDraft,
     showToast,
     dismissToast,
   }

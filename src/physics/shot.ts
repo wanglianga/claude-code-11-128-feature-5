@@ -33,6 +33,14 @@ export interface StartShotOptions {
   level: Level
   emitter?: EmitterSettings
   options?: Partial<EngineOptions>
+  /**
+   * Absolute gate-clock moment t* at which the launch happens. The gate
+   * schedule is evaluated at `clockOffset + flightTime`; default 0 keeps the
+   * historical behaviour (schedule axis starts at the shot). Alias `launchTime`
+   * is accepted for clarity.
+   */
+  launchClock?: number
+  launchTime?: number
 }
 
 export interface StartShotResult {
@@ -52,12 +60,15 @@ export function startShot({
   level,
   emitter,
   options,
+  launchClock,
+  launchTime,
 }: StartShotOptions): StartShotResult {
   return startShotFromTable(level.table, emitter ?? level.emitter, {
     levelId: level.id,
     levelName: level.name,
     levelVersion: level.version,
     options,
+    launchClock: launchClock ?? launchTime ?? 0,
   })
 }
 
@@ -65,7 +76,14 @@ export function startShot({
 export function startShotFromTable(
   sourceTable: Table,
   emitter: EmitterSettings,
-  meta: { levelId: string; levelName: string; levelVersion: number; options?: Partial<EngineOptions> },
+  meta: {
+    levelId: string
+    levelName: string
+    levelVersion: number
+    options?: Partial<EngineOptions>
+    /** Absolute gate-clock time at flight t=0 (the chosen launch moment t*). */
+    launchClock?: number
+  },
 ): StartShotResult {
   const settings = emitter
   const table = cloneTable(sourceTable)
@@ -77,7 +95,7 @@ export function startShotFromTable(
   }
 
   const engineOptions: Partial<EngineOptions> = { ...DEFAULT_ENGINE_OPTIONS, ...meta.options }
-  const state = createInitialState(position, velocity)
+  const state = createInitialState(position, velocity, meta.launchClock ?? 0)
 
   if (validation.startsInExit) {
     // Already inside the exit: immediate success, no crossing needed.
@@ -97,6 +115,7 @@ export function startShotFromTable(
       success: true,
       exactTests: 0,
       broadPhaseCandidates: 0,
+      clockTime: state.clockOffset,
     })
     state.nextContactIndex = 1
   }
@@ -123,6 +142,11 @@ export function startShotFromTable(
 /**
  * Restarts from the shot's frozen table and emitter, never from the live edit
  * document. Together with fixed quanta this guarantees the same bounce order.
+ *
+ * The table-wide gate clock is NOT reset: the restarted shot keeps the same
+ * absolute launch-clock offset as the original session, so every gate has the
+ * same phase at the same flight instant (the retry button must not restart
+ * the whole table's gate periods).
  */
 export function restartShot(session: ShotSession, options?: Partial<EngineOptions>): StartShotResult {
   return startShotFromTable(session.table, session.emitter, {
@@ -130,6 +154,7 @@ export function restartShot(session: ShotSession, options?: Partial<EngineOption
     levelName: session.levelName,
     levelVersion: session.levelVersion,
     options: options ?? session.engine.options,
+    launchClock: session.engine.state.clockOffset ?? 0,
   })
 }
 
@@ -137,6 +162,10 @@ export function restartShot(session: ShotSession, options?: Partial<EngineOption
 export function restoreSession(save: SaveRecord, phase: PlayPhase): ShotSession {
   const options: EngineOptions = { ...DEFAULT_ENGINE_OPTIONS, ...save.options }
   const state = cloneSimState(save.state)
+  // Older saves predate the gate clock; fall back to the saved top-level offset.
+  if (typeof state.clockOffset !== 'number' || !Number.isFinite(state.clockOffset)) {
+    state.clockOffset = save.clockOffset ?? 0
+  }
   const engine = createEngine(cloneTable(save.table), state, options)
   return {
     levelId: save.levelId,
@@ -212,6 +241,8 @@ export function makeSave(session: ShotSession, label: string, createdAt: number)
     emitter: { ...session.emitter },
     state: cloneSimState(state),
     options: { ...options },
+    clockOffset: state.clockOffset,
+    absoluteTime: state.time + state.clockOffset,
     snapshotFrozen: true,
   }
 }
